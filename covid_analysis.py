@@ -10,36 +10,32 @@ from plotly.subplots import make_subplots
 from prophet import Prophet
 
 METRICS = ("confirmed", "deaths", "recovered")
-RECOVERY_END = pd.Timestamp("2021-07-31")
 HORIZON = 7
-LOOKBACK = 180
-ORIGINS = 8
+LOOKBACK = 90
+ORIGINS = 6
 COLORS = {"Worldwide": "#14667d", "India": "#b74325"}
 
 
 def load_panel(folder):
-    """Read three CSV series and join the India Excel extract on daily date."""
-    india = pd.read_excel(folder / "india_jhu_extract.xlsx", parse_dates=["date"])
-    world_parts = []
-    for metric in METRICS:
-        raw = pd.read_csv(folder / f"{metric}_global.csv")
-        date_cols = [column for column in raw if column[0].isdigit()]
-        dates = pd.to_datetime(date_cols, format="%m/%d/%y")
-        values = raw[date_cols].apply(pd.to_numeric, errors="raise")
-        if values.isna().any().any():
-            raise ValueError(f"Missing source counts for {metric}")
-        india_mask = raw["Country/Region"].eq("India")
-        np.testing.assert_array_equal(
-            india.set_index("date").loc[dates, metric].astype("int64"),
-            values.loc[india_mask].sum().to_numpy(dtype="int64"),
-        )
-        others = values.loc[~india_mask].sum().astype("int64")
-        world_parts.append(pd.Series(others.to_numpy(), index=dates, name=metric))
-    outside_india = pd.concat(world_parts, axis=1).rename_axis("date").reset_index()
-    merged = outside_india.merge(india, on="date", suffixes=("_outside", "_india"),
-                                 validate="one_to_one")
-    if len(merged) != len(outside_india) or len(merged) != len(india):
-        raise ValueError("Dates do not align between CSVs and Excel.")
+    """Join the course CSV and India workbook without counting India twice."""
+    raw = pd.read_csv(folder / "covid_19_clean_complete.csv", parse_dates=["Date"])
+    raw = raw.rename(columns={metric.title(): metric for metric in METRICS})
+    keys = ["Country/Region", "Province/State", "Date"]
+    if raw.duplicated(keys).any() or raw[["Country/Region", "Date", *METRICS]].isna().any().any():
+        raise ValueError("Duplicate location-date rows or missing required fields.")
+    if raw[list(METRICS)].lt(0).any().any():
+        raise ValueError("Negative cumulative count in the course CSV.")
+    india_mask = raw["Country/Region"].eq("India")
+    source_india = raw.loc[india_mask].groupby("Date")[list(METRICS)].sum()
+    india = pd.read_excel(folder / "india_course_extract.xlsx", parse_dates=["date"])
+    read_india = india.set_index("date")[list(METRICS)].sort_index()
+    np.testing.assert_array_equal(read_india.index, source_india.index)
+    np.testing.assert_array_equal(read_india.to_numpy(), source_india.to_numpy())
+    outside = (raw.loc[~india_mask].groupby("Date")[list(METRICS)].sum()
+               .rename_axis("date").reset_index())
+    merged = outside.merge(india, on="date", suffixes=("_outside", "_india"), validate="one_to_one")
+    if len(merged) != len(outside) or len(merged) != len(india):
+        raise ValueError("Dates do not align between CSV and Excel.")
     world = pd.DataFrame({"date": merged.date, "region": "Worldwide"})
     for metric in METRICS:
         world[metric] = merged[f"{metric}_outside"] + merged[f"{metric}_india"]
@@ -47,7 +43,6 @@ def load_panel(folder):
     panel = panel.sort_values(["region", "date"]).reset_index(drop=True)
     assert not panel.duplicated(["region", "date"]).any()
     assert panel.groupby("region").date.diff().dropna().eq(pd.Timedelta(days=1)).all()
-    panel.loc[panel.date > RECOVERY_END, "recovered"] = np.nan
     grouped = panel.groupby("region", sort=False)
     for metric in METRICS:
         panel[f"daily_{metric}"] = grouped[metric].diff()
@@ -151,13 +146,10 @@ def forecast_chart(panel, forecasts):
 def build_report(panel, forecasts, scores, out):
     today = panel.date.max()
     latest = panel[panel.date.eq(today)]
-    early = panel[panel.date.eq(RECOVERY_END)]
-    summary = latest.merge(early[["region", "recovered", "reported_recovery_share_pct"]], on="region",
-                           suffixes=("", "_historical"))
-    summary = summary[["region", "confirmed", "deaths", "recovered_historical",
-                       "reported_recovery_share_pct_historical"]]
-    summary.columns = ["Region", "Confirmed at archive end", "Deaths at archive end",
-                       "Reported recoveries on 31 Jul 2021", "Reported recovery share (%)"]
+    summary = latest[["region", "confirmed", "deaths", "recovered",
+                      "reported_recovery_share_pct"]].copy()
+    summary.columns = ["Region", "Confirmed cases", "Deaths", "Reported recoveries",
+                       "Reported recovery share (%)"]
     totals = forecasts.groupby("region").forecast_cases.sum()
     peaks = []
     for region, group in panel.groupby("region"):
@@ -165,7 +157,7 @@ def build_report(panel, forecasts, scores, out):
         rec_peak = group.loc[group.avg7_recovered.idxmax()]
         peaks.append(f"<li><strong>{html.escape(region)}.</strong> The highest seven-day average "
                      f"of reported net new cases was {case_peak.avg7_confirmed:,.0f} on "
-                     f"{case_peak.date:%d %b %Y}. Within the recovery window, the seven-day "
+                     f"{case_peak.date:%d %b %Y}. The seven-day "
                      f"average of net new reported recoveries peaked at {rec_peak.avg7_recovered:,.0f} "
                      f"on {rec_peak.date:%d %b %Y}.</li>")
     chart_inputs = [
@@ -173,7 +165,7 @@ def build_report(panel, forecasts, scores, out):
         series_chart(panel, ["avg7_confirmed", "confirmed_growth_7d_pct"],
                      ["Seven-day mean net new cases", "Seven-day change in cumulative confirmed cases (%)"],
                      "Reported infection trends"),
-        series_chart(panel[panel.date.le(RECOVERY_END)],
+        series_chart(panel,
                      ["avg7_recovered", "reported_recovery_share_pct"],
                      ["Seven-day mean net new recoveries", "Reported recoveries / confirmed cases (%)"],
                      "Reported recovery trends"),
@@ -200,15 +192,14 @@ table{{border-collapse:collapse;width:100%;font-size:14px}} th,td{{padding:8px;b
 th{{background:#e6f1f4}} td:first-child,th:first-child{{text-align:left}}</style>
 <main><h1>COVID-19 trends and forecasts</h1><p class="sub">Worldwide and India · Python data science assignment</p>
 <p>This historical analysis covers {panel.date.min():%d %b %Y} to {today:%d %b %Y}. Prophet
-projects seven daily confirmed-case counts beyond the archive. The projection dates are historical
-and the results describe reported cases in that archive.</p>
-<h2>Data preparation</h2><p>Pandas combines three Johns Hopkins CSV tables with an India Excel extract
-created from those same source files. India is excluded from the CSV subtotal before merging,
+projects seven daily confirmed-case counts beyond the supplied dataset. The projection dates are historical and the results describe reported cases.</p>
+<h2>Data preparation</h2><p>Pandas combines the course-supplied CSV with an India Excel extract created from the same CSV.
+The source contains 49,068 location-date records. Blank province fields identify country-level rows.
+India is excluded from the CSV subtotal before merging,
 then added once to the worldwide series. All dates align and observations are unique by region and date.
 The worldwide total includes India. Negative daily differences reflect reporting corrections, so they
 are retained in historical trends and excluded when fitting and scoring a new-case model.</p>
-<p>The recovery analysis ends on 31 July 2021 because reporting was phased out and coverage
-varied by jurisdiction. The displayed recovery share uses cumulative reported recoveries divided
+<p>Recovery reporting varies by jurisdiction. The displayed recovery share uses cumulative reported recoveries divided
 by cumulative confirmed cases. It cannot be interpreted as the probability that an individual recovers.</p>
 <div class="table">{summary.to_html(index=False, border=0, float_format=lambda x: f"{x:,.2f}")}</div>
 <h2>Reported infection and recovery trends</h2>
@@ -217,24 +208,23 @@ by cumulative confirmed cases. It cannot be interpreted as the probability that 
 confirmed cases. These measures depend on reporting and testing. They do not estimate transmission
 rates or total infections.</p>{''.join(figures[:3])}
 <h2>Seven-day Prophet forecast</h2>
-<p>Prophet fits up to 180 recent days of log-transformed net new cases, with weekday seasonality
-and a piecewise trend. Eight disjoint seven-day holdouts per region compare it with a weekday
+<p>Prophet fits up to 90 recent days of log-transformed net new cases, with weekday seasonality
+and a piecewise trend. Six disjoint seven-day holdouts per region compare it with a weekday
 naive baseline. Models train on the history available at each origin. The baseline repeats the
 previous week's corresponding weekdays. The figures retain the requested Prophet outputs even
 where the baseline performs better.</p>
 <div class="table">{scores.to_html(index=False, border=0, float_format=lambda x: f"{x:,.2f}")}</div>
 <p>{' '.join(comparisons)}</p>
 {figures[3]}
-<p>The forecast sums to {int(totals['Worldwide']):,} reported new cases worldwide, including
-{int(totals['India']):,} in India. Case estimates are back-transformed, clipped at zero, and rounded
+<p>The forecast sums to {int(totals['Worldwide']):,} reported new cases worldwide, across seven days. The separately fitted India model projects
+{int(totals['India']):,} cases. The two forecasts were fitted independently. Case estimates are back-transformed, clipped at zero, and rounded
 to whole counts. Intervals are model-based 80% ranges whose coverage is not guaranteed. Cumulative
 point forecasts add projected new counts to the last reported total.</p>
 <div class="table">{detail.to_html(index=False, border=0)}</div>
 <h2>Limits and source</h2>
 <p>Reporting interruptions, revisions, testing changes, and calendar effects can dominate daily
-values. The model extrapolates recent reporting patterns over seven days. The Johns Hopkins series
-was archived in March 2023.</p>
-<p>Source: <a href="https://github.com/CSSEGISandData/COVID-19">Johns Hopkins University CSSE COVID-19 data archive</a>.</p>
+values. The model extrapolates recent reporting patterns over seven days. The supplied course dataset ends in July 2020.</p>
+<p>Source: <code>covid_19_clean_complete.csv</code>, supplied with the Intellipaat project brief.</p>
 </main></html>"""
     (out / "COVID19_Trend_Report.html").write_text(report, encoding="utf-8")
 
